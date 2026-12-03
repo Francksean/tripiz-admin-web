@@ -1,4 +1,4 @@
-const API_BASE_URL = 'https://tripiz-api-production-d0f2.up.railway.app';
+const API_BASE_URL = 'https://tripiz-api-production-b24925e7.up.railway.app';
 
 const api = {
     async request(endpoint, options = {}) {
