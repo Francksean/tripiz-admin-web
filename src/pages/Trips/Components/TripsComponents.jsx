@@ -6,7 +6,9 @@ import { CreateTripModal } from "./AddModal.jsx";
 import { busService }        from "../../../Services/BusService.js";
 import { userService }       from "../../../Services/UserService.js";
 import { itineraryService }  from "../../../Services/ItineraireService.js";
+import { stationService }    from "../../../Services/StationService.js";
 import { trajetService }     from "../../../Services/TrajetService.js";
+import { findTripConflicts } from "../utils/tripConstraints.js";
 
 // ── Charte TRIPIZ (cohérente avec StatisticsPage.jsx) ───────────────────────
 const BRAND = {
@@ -73,10 +75,14 @@ const TripsManagement = () => {
     const [selectedTrip, setSelectedTrip]       = useState(null);
     const [tripToEdit, setTripToEdit]           = useState(null);
 
-    // Lookups pour résoudre les UUIDs en noms lisibles
-    const [busMap, setBusMap]             = useState({});
-    const [driverMap, setDriverMap]       = useState({});
-    const [itineraryMap, setItineraryMap] = useState({});
+    // Lookups pour résoudre les UUIDs en noms lisibles et vérifier les contraintes
+    const [busMap, setBusMap]                       = useState({});
+    const [busDetailsMap, setBusDetailsMap]         = useState({});
+    const [driverMap, setDriverMap]                 = useState({});
+    const [driverDetailsMap, setDriverDetailsMap]   = useState({});
+    const [itineraryMap, setItineraryMap]           = useState({});
+    const [itineraryDetailsMap, setItineraryDetailsMap] = useState({});
+    const [stationMap, setStationMap]               = useState({});
 
     // Listes pour les selects des modaux
     const [buses, setBuses]           = useState([]);
@@ -97,59 +103,105 @@ const TripsManagement = () => {
         setLoading(true);
         setError(null);
         try {
-            const [tripsData, busList, driverList, itineraryList, statsData, totalTrips] =
+            const [tripsData, busList, driverList, itineraryList, stationList, statsData, totalTrips] =
                 await Promise.allSettled([
                     trajetService.getAllTrips(),
                     busService.getAllBuses(),
                     userService.getAllDrivers ? userService.getAllDrivers() : Promise.resolve([]),
                     itineraryService.getAllItineraries(),
+                    stationService.getAllStations(),
                     trajetService.getStatistics(),
                     trajetService.countTrips(),
                 ]);
 
+            const sMap = {};
+            const sNameMap = {};
+            if (stationList.status === 'fulfilled' && Array.isArray(stationList.value)) {
+                stationList.value.forEach(st => {
+                    const id = st.stationId ?? st.station_id ?? st.id;
+                    const name = st.stationName ?? st.station_name ?? st.name;
+                    if (id !== undefined) {
+                        sMap[String(id)] = st;
+                        if (name) sNameMap[String(id)] = name;
+                    }
+                });
+            } else if (stationList.status === 'rejected') {
+                console.error('stationService.getAllStations() a échoué:', stationList.reason);
+            }
+            setStationMap(sMap);
+
             const bMap = {};
+            const bDetailsMap = {};
             const bList = [];
             if (busList.status === 'fulfilled' && Array.isArray(busList.value)) {
                 busList.value.forEach(b => {
                     const id = b.busId ?? b.id ?? b.bus_id;
                     const label = `Bus ${b.busNumber ?? b.bus_number ?? '?'} - ${b.matriculation || b.immatriculation || ''}`.trim();
-                    if (id !== undefined) bMap[String(id)] = label;
-                    bList.push({ id, label });
+                    if (id !== undefined) {
+                        bMap[String(id)] = label;
+                        bDetailsMap[String(id)] = b;
+                    }
+                    bList.push({ id, label, status: b.status || '' });
                 });
             } else if (busList.status === 'rejected') {
                 console.error('busService.getAllBuses() a échoué:', busList.reason);
             }
             setBusMap(bMap);
+            setBusDetailsMap(bDetailsMap);
             setBuses(bList);
 
             const dMap = {};
+            const dDetailsMap = {};
             const dList = [];
             if (driverList.status === 'fulfilled' && Array.isArray(driverList.value)) {
                 driverList.value.forEach(d => {
                     const id = d.userId ?? d.id ?? d.driver_id;
                     const label = [d.firstName, d.lastName].filter(Boolean).join(' ') || d.email || String(id);
-                    if (id !== undefined) dMap[String(id)] = label;
-                    dList.push({ id, label });
+                    if (id !== undefined) {
+                        dMap[String(id)] = label;
+                        dDetailsMap[String(id)] = d;
+                    }
+                    dList.push({ id, label, status: d.status || '' });
                 });
             } else if (driverList.status === 'rejected') {
                 console.error('userService.getAllDrivers() a échoué:', driverList.reason);
             }
             setDriverMap(dMap);
+            setDriverDetailsMap(dDetailsMap);
             setDrivers(dList);
 
             const iMap = {};
+            const iDetailsMap = {};
             const iList = [];
             if (itineraryList.status === 'fulfilled' && Array.isArray(itineraryList.value)) {
                 itineraryList.value.forEach(i => {
                     const id = i.itinerary_id ?? i.itinaryId ?? i.itinary_id ?? i.id;
-                    const label = `${i.itinerary_name || i.itinary_name || '?'}`;
-                    if (id !== undefined) iMap[String(id)] = label;
-                    iList.push({ id, label });
+                    const depId = i.departure_station ?? i.departureStation ?? '';
+                    const arrId = i.arrival_station ?? i.arrivalStation ?? '';
+                    const depName = depId ? (sNameMap[String(depId)] || '') : '';
+                    const arrName = arrId ? (sNameMap[String(arrId)] || '') : '';
+                    const baseLabel = `${i.itinerary_name || i.itinary_name || i.itenary_name || '?'}`;
+                    const label = depName && arrName ? `${baseLabel} (${depName} → ${arrName})` : baseLabel;
+                    if (id !== undefined) {
+                        iMap[String(id)] = baseLabel;
+                        iDetailsMap[String(id)] = i;
+                    }
+                    iList.push({
+                        id,
+                        label,
+                        departureStationId: depId,
+                        arrivalStationId: arrId,
+                        departureStationName: depName,
+                        arrivalStationName: arrName,
+                        durationMinutes: Number(i.estimated_duration ?? i.estimatedDuration ?? 0) || 0,
+                        distanceKm: Number(i.distance ?? 0) || 0,
+                    });
                 });
             } else if (itineraryList.status === 'rejected') {
                 console.error('itineraryService.getAllItineraries() a échoué:', itineraryList.reason);
             }
             setItineraryMap(iMap);
+            setItineraryDetailsMap(iDetailsMap);
             setItineraries(iList);
 
 
@@ -204,22 +256,42 @@ const TripsManagement = () => {
     };
 
     const handleSaveEdit = async (trip) => {
-        try {
-            await trajetService.updateTrip(trip.trip_id || trip.id, trip);
-            setTrips(prev => prev.map(t => (t.trip_id || t.id) === (trip.trip_id || trip.id) ? trip : t));
-        } catch (err) {
-            alert('Erreur modification : ' + err.message);
+        const tripId = trip.trip_id || trip.id;
+        const { hasConflict, busConflict, driverConflict, itineraryConflict } = findTripConflicts({
+            candidate: trip,
+            trips,
+            itineraryMap: itineraryDetailsMap,
+            stationMap,
+            busMap: busDetailsMap,
+            driverMap: driverDetailsMap,
+            excludeTripId: tripId,
+        });
+        if (hasConflict) {
+            const messages = [busConflict?.message, driverConflict?.message, itineraryConflict?.message].filter(Boolean);
+            throw new Error(messages.join(' '));
         }
+
+        await trajetService.updateTrip(tripId, trip);
+        await loadAll();
     };
 
     const handleCreateTrip = async (tripData) => {
-        try {
-            const created = await trajetService.createTrip(tripData);
-            await loadAll();
-            return created;
-        } catch (err) {
-            throw err;
+        const { hasConflict, busConflict, driverConflict, itineraryConflict } = findTripConflicts({
+            candidate: tripData,
+            trips,
+            itineraryMap: itineraryDetailsMap,
+            stationMap,
+            busMap: busDetailsMap,
+            driverMap: driverDetailsMap,
+        });
+        if (hasConflict) {
+            const messages = [busConflict?.message, driverConflict?.message, itineraryConflict?.message].filter(Boolean);
+            throw new Error(messages.join(' '));
         }
+
+        const created = await trajetService.createTrip(tripData);
+        await loadAll();
+        return created;
     };
 
     const statsCards = [
@@ -412,6 +484,11 @@ const TripsManagement = () => {
                     buses={buses}
                     drivers={drivers}
                     itineraries={itineraries}
+                    trips={trips}
+                    itineraryDetailsMap={itineraryDetailsMap}
+                    stationMap={stationMap}
+                    busDetailsMap={busDetailsMap}
+                    driverDetailsMap={driverDetailsMap}
                 />
 
                 <EditTripModal
@@ -422,6 +499,11 @@ const TripsManagement = () => {
                     buses={buses}
                     drivers={drivers}
                     itineraries={itineraries}
+                    trips={trips}
+                    itineraryDetailsMap={itineraryDetailsMap}
+                    stationMap={stationMap}
+                    busDetailsMap={busDetailsMap}
+                    driverDetailsMap={driverDetailsMap}
                 />
             </div>
         </div>
