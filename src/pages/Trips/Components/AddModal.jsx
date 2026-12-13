@@ -1,6 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Save, Calendar, Clock, MapPin, Bus, User, AlertCircle, Map } from 'lucide-react';
+import {
+    findTripConflicts,
+    formatMinutesToTime,
+    formatResourceOptionLabel,
+    getResourceAvailability,
+    isDepartureInPast,
+    parseTimeToMinutes,
+} from '../utils/tripConstraints.js';
 
 const EMPTY_FORM = {
     bus_id: '',
@@ -38,25 +46,66 @@ const SectionHeader = ({ icon: Icon, title }) => (
     </div>
 );
 
-// Ajout des propriétés buses, drivers, itineraries reçues du parent
-export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers = [], itineraries = [] }) => {
+// Ajout des propriétés buses, drivers, itineraries, trips reçues du parent
+export const CreateTripModal = ({
+    isOpen,
+    onClose,
+    onSave,
+    buses = [],
+    drivers = [],
+    itineraries = [],
+    trips = [],
+    itineraryDetailsMap = {},
+    stationMap = {},
+    busDetailsMap = {},
+    driverDetailsMap = {},
+}) => {
     const [formData, setFormData] = useState(EMPTY_FORM);
     const [errors, setErrors]     = useState({});
+    const [submitError, setSubmitError] = useState('');
     const [submitting, setSubmitting] = useState(false);
 
     useEffect(() => {
         if (isOpen) {
             setFormData(EMPTY_FORM);
             setErrors({});
+            setSubmitError('');
             setSubmitting(false);
         }
     }, [isOpen]);
+
+    const conflicts = useMemo(() => findTripConflicts({
+        candidate: formData,
+        trips,
+        itineraryMap: itineraryDetailsMap,
+        stationMap,
+        busMap: busDetailsMap,
+        driverMap: driverDetailsMap,
+    }), [formData, trips, itineraryDetailsMap, stationMap, busDetailsMap, driverDetailsMap]);
+
+    const { busyBuses, busyDrivers } = useMemo(() => getResourceAvailability({
+        tripDate: formData.trip_date,
+        scheduleDeparture: formData.schedule_departure,
+        itineraryId: formData.itinerary_id,
+        tripStatus: formData.trip_status,
+        trips,
+        buses,
+        drivers,
+        itineraryMap: itineraryDetailsMap,
+        stationMap,
+    }), [formData.trip_date, formData.schedule_departure, formData.itinerary_id, formData.trip_status, trips, buses, drivers, itineraryDetailsMap, stationMap]);
+
+    const selectedItinerary = useMemo(
+        () => itineraries.find(i => String(i.id) === String(formData.itinerary_id)) || null,
+        [itineraries, formData.itinerary_id]
+    );
 
     if (!isOpen) return null;
 
     const handleChange = (field, value) => {
         setFormData(prev => ({ ...prev, [field]: value }));
         if (errors[field]) setErrors(prev => ({ ...prev, [field]: '' }));
+        if (submitError) setSubmitError('');
     };
 
     const validate = () => {
@@ -67,6 +116,10 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
         if (!formData.trip_date)          e.trip_date = 'Requise';
         if (!formData.schedule_departure) e.schedule_departure = 'Requise';
 
+        if (conflicts.busConflict)       e.bus_id = conflicts.busConflict.message;
+        if (conflicts.driverConflict)    e.driver_id = conflicts.driverConflict.message;
+        if (conflicts.itineraryConflict) e.itinerary_id = conflicts.itineraryConflict.message;
+
         setErrors(e);
         return Object.keys(e).length === 0;
     };
@@ -75,6 +128,7 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
         e.preventDefault();
         if (!validate()) return;
         setSubmitting(true);
+        setSubmitError('');
         try {
             // Ajout des secondes attendues par les formats Time de l'API (:00)
             const payload = {
@@ -82,18 +136,26 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
                 schedule_departure: formData.schedule_departure.length === 5 ? `${formData.schedule_departure}:00` : formData.schedule_departure,
                 passenger_count: Number(formData.passenger_count) || 0
             };
-            console.log('Payload envoyé:', payload);
 
             await onSave(payload);
             onClose();
         } catch (err) {
             console.error(err);
+            setSubmitError(err?.message || 'Erreur lors de la création du trajet.');
         } finally {
             setSubmitting(false);
         }
     };
 
-    const hasErrors = Object.keys(errors).length > 0;
+    const busError = errors.bus_id || conflicts.busConflict?.message || '';
+    const driverError = errors.driver_id || conflicts.driverConflict?.message || '';
+    const itineraryError = errors.itinerary_id || conflicts.itineraryConflict?.message || '';
+    const hasErrors = Object.values(errors).some(Boolean) || conflicts.hasConflict || Boolean(submitError);
+    const pastWarning = formData.trip_status === 'PROGRAMME' && isDepartureInPast(formData.trip_date, formData.schedule_departure);
+    const departureMin = parseTimeToMinutes(formData.schedule_departure);
+    const estimatedEndLabel = (departureMin !== null && selectedItinerary?.durationMinutes > 0)
+        ? formatMinutesToTime(departureMin + selectedItinerary.durationMinutes)
+        : null;
 
     const modal = (
         <div
@@ -128,7 +190,17 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
                     {hasErrors && (
                         <div className="bg-red-50 border border-red-100 rounded-xl p-3 flex gap-2">
                             <AlertCircle className="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" />
-                            <p className="text-xs text-red-700">Veuillez corriger les champs manquants ou erronés.</p>
+                            <div className="text-xs text-red-700 space-y-1">
+                                {submitError && <p className="font-medium">{submitError}</p>}
+                                {conflicts.hasConflict && (
+                                    <p className="font-medium">
+                                        Affectation impossible : vérifiez la disponibilité horaire, la continuité entre stations et le statut des ressources sélectionnées.
+                                    </p>
+                                )}
+                                {!submitError && !conflicts.hasConflict && (
+                                    <p>Veuillez corriger les champs manquants ou erronés.</p>
+                                )}
+                            </div>
                         </div>
                     )}
 
@@ -136,24 +208,38 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
                     <div className="bg-gray-50 rounded-xl p-4 space-y-3">
                         <SectionHeader icon={Bus} title="Affectation" />
                         <div className="grid grid-cols-2 gap-3">
-                            <Field label="Sélectionner le bus *" icon={Bus} error={errors.bus_id}>
+                            <Field label="Sélectionner le bus *" icon={Bus} error={busError}>
                                 <select
                                     value={formData.bus_id}
                                     onChange={(e) => handleChange('bus_id', e.target.value)}
-                                    className={getInputCls(!!errors.bus_id)}
+                                    className={getInputCls(!!busError)}
                                 >
                                     <option value="">Sélectionner…</option>
-                                    {buses.map(b => <option key={b.id} value={b.id}>{b.label}</option>)}
+                                    {buses.map(b => {
+                                        const busy = busyBuses.get(String(b.id));
+                                        return (
+                                            <option key={b.id} value={b.id} disabled={Boolean(busy)}>
+                                                {formatResourceOptionLabel(b.label, busy)}
+                                            </option>
+                                        );
+                                    })}
                                 </select>
                             </Field>
-                            <Field label="Chauffeur *" icon={User} error={errors.driver_id}>
+                            <Field label="Chauffeur *" icon={User} error={driverError}>
                                 <select
                                     value={formData.driver_id}
                                     onChange={(e) => handleChange('driver_id', e.target.value)}
-                                    className={getInputCls(!!errors.driver_id)}
+                                    className={getInputCls(!!driverError)}
                                 >
                                     <option value="">Sélectionner…</option>
-                                    {drivers.map(d => <option key={d.id} value={d.id}>{d.label}</option>)}
+                                    {drivers.map(d => {
+                                        const busy = busyDrivers.get(String(d.id));
+                                        return (
+                                            <option key={d.id} value={d.id} disabled={Boolean(busy)}>
+                                                {formatResourceOptionLabel(d.label, busy)}
+                                            </option>
+                                        );
+                                    })}
                                 </select>
                             </Field>
                         </div>
@@ -162,16 +248,32 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
                     {/* Parcours / Itinéraire */}
                     <div className="bg-gray-50 rounded-xl p-4 space-y-3">
                         <SectionHeader icon={MapPin} title="Parcours" />
-                        <Field label="Itinéraire de la ligne *" icon={MapPin} error={errors.itinerary_id}>
+                        <Field label="Itinéraire de la ligne *" icon={MapPin} error={itineraryError}>
                             <select
                                 value={formData.itinerary_id}
                                 onChange={(e) => handleChange('itinerary_id', e.target.value)}
-                                className={getInputCls(!!errors.itinerary_id)}
+                                className={getInputCls(!!itineraryError)}
                             >
                                 <option value="">Sélectionner un itinéraire…</option>
                                 {itineraries.map(i => <option key={i.id} value={i.id}>{i.label}</option>)}
                             </select>
                         </Field>
+                        {selectedItinerary && (selectedItinerary.departureStationName || selectedItinerary.durationMinutes > 0) && (
+                            <p className="text-[11px] text-gray-500 flex items-center gap-1.5">
+                                <MapPin size={11} className="text-blue-500 flex-shrink-0" />
+                                <span>
+                                    {selectedItinerary.departureStationName && selectedItinerary.arrivalStationName
+                                        ? `Départ : ${selectedItinerary.departureStationName} → Arrivée : ${selectedItinerary.arrivalStationName}`
+                                        : ''}
+                                    {selectedItinerary.distanceKm > 0
+                                        ? `${selectedItinerary.departureStationName ? ' • ' : ''}${selectedItinerary.distanceKm} km`
+                                        : ''}
+                                    {selectedItinerary.durationMinutes > 0
+                                        ? ` • Durée estimée : ${selectedItinerary.durationMinutes} min`
+                                        : ''}
+                                </span>
+                            </p>
+                        )}
                     </div>
 
                     {/* Planification Temporelle */}
@@ -200,7 +302,7 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
                             </Field>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-3">
+                        <div className="grid grid-cols-2 gap-3 items-end">
                             <Field label="Départ prévu *" icon={Clock} error={errors.schedule_departure}>
                                 <input
                                     type="time"
@@ -209,7 +311,17 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
                                     className={getInputCls(!!errors.schedule_departure)}
                                 />
                             </Field>
+                            {estimatedEndLabel && (
+                                <div className="px-3 py-2 text-xs bg-blue-50 text-blue-700 rounded-lg border border-blue-100">
+                                    Fin estimée : <span className="font-semibold">{estimatedEndLabel}</span>
+                                </div>
+                            )}
                         </div>
+                        {pastWarning && (
+                            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                                Attention : l'horaire choisi est déjà passé pour un trajet « Programmé ».
+                            </p>
+                        )}
                     </div>
 
                     {/* Boutons d'action */}
@@ -223,7 +335,7 @@ export const CreateTripModal = ({ isOpen, onClose, onSave, buses = [], drivers =
                         </button>
                         <button
                             type="submit"
-                            disabled={submitting}
+                            disabled={submitting || conflicts.hasConflict}
                             className="flex items-center gap-2 px-5 py-2 text-sm font-medium text-white bg-blue-600 rounded-xl hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                             <Save size={14} />
